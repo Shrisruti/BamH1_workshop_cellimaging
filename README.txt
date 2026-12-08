@@ -8,8 +8,11 @@ Pipeline:
   2. Each cell's features z-scored against its OWN PLATE's 'DMSO'
      control cells (mean/std pooled from that plate's DMSO cells).
   3. All cells within a well averaged (mean) -> one vector per well.
-  4. Correlation-pruned (threshold 0.95, decided on the
-     train split only): 2476 -> 850 features.
+  4. Wells with n_cells < 50 dropped (17 of 312):
+     a mean over too few cells is noise, not a real measurement, and can
+     dominate correlation/PCA with spurious outliers (see n_cells_distribution.png).
+  5. Correlation-pruned (threshold 0.95, decided on the
+     train split only): 2476 -> 855 features.
 
 Compound/concentration/moa come from the curated metadata file
 (BBBC021_moa_ge4_compounds_with_DMSO.csv), joined on (plate, well).
@@ -27,7 +30,7 @@ Compound -> split assignment:
   Protein degradation: ALLN->train, MG-132->train, lactacystin->test, proteasome inhibitor I->validation
 
 To get X / Y for training:
-  X = df[feature_columns]      (see feature_columns.txt, 850 columns)
+  X = df[feature_columns]      (see feature_columns.txt, 855 columns)
   Y = df[["moa"]]  (5 classes: the 4 MoAs + DMSO)
   train = df[df.split == "train"]; test = df[df.split == "test"]; val = df[df.split == "validation"]
 
@@ -42,31 +45,37 @@ Columns:
       treatment applied to the well.
   split
       "train" / "test" / "validation", assigned by compound (see above).
-  850 feature columns (see feature_columns.txt) = X
+  855 feature columns (see feature_columns.txt) = X
       numeric CellProfiler morphology/intensity/texture features, prefixed
       Nuclei_/Cells_/Cytoplasm_. Per-plate z-scored against DMSO controls,
       correlation-pruned, averaged per well.
 
-Split sizes (wells): train=147, test=70, validation=95
+Split sizes (wells): train=135, test=69, validation=91
 MoA counts:
 moa
-DMSO                         198
-Microtubule destabilizers     42
+DMSO                         191
+Microtubule destabilizers     39
 DNA damage                    27
-DNA replication               24
-Protein degradation           21
+DNA replication               20
+Protein degradation           18
 
 well_features_pca.csv / well_features_pca.parquet
-Same rows and id/label/split columns, but the 850 feature columns
+Same rows and id/label/split columns, but the 855 feature columns
 are replaced by 50 principal components (PC1..PC50),
 fit by PCA on the train split's pruned features and applied to all rows.
-Together they explain 98.8% of the train split's variance.
+Together they explain 96.8% of the train split's variance.
 See pca_scree.png for per-component variance.
 
 pca_scree_nuclei.png / pca_scree_cells.png / pca_scree_cytoplasm.png
 Same idea as pca_scree.png, but PCA fit separately on each object type's
 own pruned feature subset (not used to build any output table, just to
 compare how much variance each feature type carries on its own).
+
+n_cells_distribution.png
+Histogram of cells-per-well across ALL 312 wells (before the
+--min_cells filter), with the cutoff (50) marked. Shows why
+the filter is needed: most wells have hundreds of cells, but a handful
+have only a few, giving an unreliable per-well mean.
 
 correlation_heatmap.png
 Pearson correlation matrix of all 2476 features (before

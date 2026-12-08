@@ -26,15 +26,22 @@ Across all plates:
     train/test/val fractions, since DMSO isn't a held-out "drug" but is
     still needed in every split (as a class, and it's already used above
     for normalization regardless of split).
+  - Drop wells averaged over fewer than --min_cells cells (default 50):
+    a well's feature vector is the mean over its segmented cells, so a
+    well with only a handful of cells gives a noisy, outlier-prone vector
+    (one mis-segmented fragment can dominate the mean) that can swamp
+    correlation/PCA with spurious variance. well_features_raw.csv keeps
+    every well (unfiltered) so this cutoff can be inspected/redone.
   - Correlation-based pruning, decided on the train split only.
   - PCA to --pca_components (default 50), fit on train split only, plus a
     scree plot.
 
 Output (in --out):
-  well_features_raw.csv              one row per well: id/label/split + ALL common features, pre-pruning
-  well_features.csv / .parquet       one row per well: id/label/split + pruned features (X)
+  well_features_raw.csv              one row per well (UNFILTERED by cell count): id/label/split + ALL common features, pre-pruning
+  well_features.csv / .parquet       one row per well (--min_cells filtered): id/label/split + pruned features (X)
   well_features_pca.csv / .parquet   same rows, features replaced by PCA components
   feature_columns.txt                the pruned feature columns
+  n_cells_distribution.png           cells-per-well histogram, with the --min_cells cutoff marked
   pca_scree.png                      explained variance per PCA component
   README.txt                         column reference + the compound/split assignment
 
@@ -63,6 +70,9 @@ p.add_argument("--max_nan_col", type=float, default=0.05,
                 help="drop a feature column if more than this fraction of its matched cells are NaN (per plate)")
 p.add_argument("--control_compound", default="DMSO")
 p.add_argument("--corr_threshold", type=float, default=0.95)
+p.add_argument("--min_cells", type=int, default=50,
+                help="drop wells averaged over fewer than this many segmented cells "
+                     "(noisy, outlier-prone feature vectors)")
 p.add_argument("--pca_components", type=int, default=50)
 p.add_argument("--train_frac", type=float, default=0.5, help="DMSO-well fraction assigned to train")
 p.add_argument("--test_frac", type=float, default=0.25, help="DMSO-well fraction assigned to test (remainder goes to validation)")
@@ -227,11 +237,33 @@ if missing_split.any():
 print("\nSplit sizes (wells): " + ", ".join(
     f"{s}={int((wells['split'] == s).sum())}" for s in ["train", "test", "validation"]))
 
-# Save the RAW per-well features (all common_feats, pre-pruning) so the
-# workshop notebook can redo correlation pruning / PCA / plotting itself.
+# Distribution of cells-per-well (all wells, before any filtering), to show
+# why a minimum-cell cutoff is needed: wells averaged over only a handful
+# of cells give noisy, outlier-prone feature vectors, not real measurements.
+fig, ax = plt.subplots(figsize=(7, 4))
+ax.hist(wells["n_cells"], bins=50, color="steelblue")
+ax.axvline(args.min_cells, color="firebrick", linestyle="--", label=f"min_cells = {args.min_cells}")
+ax.set_xlabel("Cells per well (n_cells)")
+ax.set_ylabel("Number of wells")
+ax.set_title("Cells-per-well distribution (all wells, pre-filtering)")
+ax.legend()
+fig.tight_layout()
+fig.savefig(OUT / "n_cells_distribution.png", dpi=150)
+plt.close(fig)
+
+# Save the RAW per-well features (all common_feats, pre-pruning, UNFILTERED
+# by cell count) so the workshop notebook can redo this filtering / the
+# correlation pruning / PCA / plotting itself.
 wells.to_csv(OUT / "well_features_raw.csv", index=False)
 
-# 4. Correlation-based pruning, decided on the train split only.
+# 4. Drop wells averaged over too few cells: their per-well mean is noise,
+#    not signal, and can dominate correlation/PCA with spurious outliers.
+n_before = len(wells)
+wells = wells[wells["n_cells"] >= args.min_cells].reset_index(drop=True)
+print(f"\nDropped {n_before - len(wells)} of {n_before} wells with n_cells < {args.min_cells} "
+      f"(noisy low-cell-count wells), {len(wells)} remain.")
+
+# 5. Correlation-based pruning, decided on the train split only.
 train_feats = wells.loc[wells["split"] == "train", common_feats]
 corr_signed = train_feats.corr()
 corr = corr_signed.abs()
@@ -273,7 +305,7 @@ def scree_plot(var_ratio, title, path):
     plt.close(fig)
 
 
-# 5. PCA, fit on the train split only.
+# 6. PCA, fit on the train split only.
 train_mask = wells["split"] == "train"
 n_components = min(args.pca_components, len(feats), int(train_mask.sum()))
 pca = PCA(n_components=n_components, random_state=args.seed)
@@ -289,7 +321,7 @@ print(f"\nPCA: {n_components} components kept, "
 scree_plot(var_ratio, "PCA scree plot (fit on train split, all feature types)",
             OUT / "pca_scree.png")
 
-# 5b. Same PCA, separately per object type (Nuclei/Cells/Cytoplasm), on
+# 6b. Same PCA, separately per object type (Nuclei/Cells/Cytoplasm), on
 #     that type's own (pruned) feature subset, for comparison.
 for obj_name, obj_prefix in [("Nuclei", "Nuclei_"), ("Cells", "Cells_"), ("Cytoplasm", "Cytoplasm_")]:
     obj_feats = [f for f in feats if f.startswith(obj_prefix)]
@@ -305,7 +337,7 @@ for obj_name, obj_prefix in [("Nuclei", "Nuclei_"), ("Cells", "Cells_"), ("Cytop
     scree_plot(obj_var_ratio, f"PCA scree plot (fit on train split, {obj_name} features only)",
                 OUT / f"pca_scree_{obj_name.lower()}.png")
 
-# 6. Write outputs.
+# 7. Write outputs.
 wells.to_csv(OUT / "well_features.csv", index=False)
 wells.to_parquet(OUT / "well_features.parquet", index=False)
 wells_pca.to_csv(OUT / "well_features_pca.csv", index=False)
@@ -329,7 +361,10 @@ Pipeline:
   2. Each cell's features z-scored against its OWN PLATE's '{args.control_compound}'
      control cells (mean/std pooled from that plate's DMSO cells).
   3. All cells within a well averaged (mean) -> one vector per well.
-  4. Correlation-pruned (threshold {args.corr_threshold}, decided on the
+  4. Wells with n_cells < {args.min_cells} dropped ({n_before - len(wells)} of {n_before}):
+     a mean over too few cells is noise, not a real measurement, and can
+     dominate correlation/PCA with spurious outliers (see n_cells_distribution.png).
+  5. Correlation-pruned (threshold {args.corr_threshold}, decided on the
      train split only): {len(common_feats)} -> {len(feats)} features.
 
 Compound/concentration/moa come from the curated metadata file
@@ -380,6 +415,12 @@ pca_scree_nuclei.png / pca_scree_cells.png / pca_scree_cytoplasm.png
 Same idea as pca_scree.png, but PCA fit separately on each object type's
 own pruned feature subset (not used to build any output table, just to
 compare how much variance each feature type carries on its own).
+
+n_cells_distribution.png
+Histogram of cells-per-well across ALL {n_before} wells (before the
+--min_cells filter), with the cutoff ({args.min_cells}) marked. Shows why
+the filter is needed: most wells have hundreds of cells, but a handful
+have only a few, giving an unreliable per-well mean.
 
 correlation_heatmap.png
 Pearson correlation matrix of all {len(common_feats)} features (before
