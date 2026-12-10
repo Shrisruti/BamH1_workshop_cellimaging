@@ -12,8 +12,12 @@ Per plate (F:\\BamH1\\measurements_WeekX_XXXXX\\):
     joined on (plate, well). Rows whose well isn't in that curated subset
     are dropped (not part of the 4-MoA experiment).
   - z-score every cell's features against that SAME plate's own DMSO
-    cells (mean/std pooled from DMSO cells on that plate), applied before
-    any further processing.
+    cells, applied before any further processing. The baseline mean/std
+    can be pooled two ways (--dmso_baseline):
+      'cell' (default): pool all DMSO cells directly -- a DMSO well with
+        more cells counts for more in the baseline.
+      'well': average each DMSO well first, then pool those well-level
+        means -- every DMSO well counts equally, regardless of cell count.
   - Average (mean) all cells within a well -> one feature vector per well.
 
 Across all plates:
@@ -69,6 +73,11 @@ p.add_argument("--prefix", default="bbbc021_")
 p.add_argument("--max_nan_col", type=float, default=0.05,
                 help="drop a feature column if more than this fraction of its matched cells are NaN (per plate)")
 p.add_argument("--control_compound", default="DMSO")
+p.add_argument("--dmso_baseline", choices=["cell", "well"], default="cell",
+                help="how to pool a plate's DMSO cells into the z-score mean/std: "
+                     "'cell' pools all DMSO cells directly (a DMSO well with more cells "
+                     "counts for more); 'well' averages each DMSO well first, then pools "
+                     "those well-level means (every DMSO well counts equally)")
 p.add_argument("--corr_threshold", type=float, default=0.95)
 p.add_argument("--min_cells", type=int, default=50,
                 help="drop wells averaged over fewer than this many segmented cells "
@@ -147,8 +156,17 @@ def process_plate(plate_id, curated):
     n_control = int(is_control.sum())
     if n_control == 0:
         raise SystemExit(f"Plate {plate_id}: no '{args.control_compound}' cells found, cannot normalize.")
-    mean = cells.loc[is_control, feats].mean()
-    std = cells.loc[is_control, feats].std()
+    if args.dmso_baseline == "well":
+        # average each DMSO well first, so a well with more cells doesn't outweigh one
+        # with fewer -- every DMSO well counts as one equal replicate.
+        control_well_means = cells.loc[is_control, feats + ["well"]].groupby("well").mean()
+        mean = control_well_means.mean()
+        std = control_well_means.std()
+    else:
+        # pool all DMSO cells directly -- a DMSO well with more cells implicitly
+        # counts for more in the baseline than one with fewer.
+        mean = cells.loc[is_control, feats].mean()
+        std = cells.loc[is_control, feats].std()
     flat = std == 0
     if flat.any():
         std[flat] = 1.0
